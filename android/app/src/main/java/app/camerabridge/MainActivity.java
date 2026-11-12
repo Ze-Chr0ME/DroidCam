@@ -12,6 +12,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.hardware.display.DisplayManager;
+import android.media.projection.MediaProjectionManager;
 import android.os.*;
 import android.provider.Settings;
 import android.text.TextUtils;
@@ -22,9 +23,11 @@ import android.widget.*;
 public final class MainActivity extends Activity implements CameraService.Listener, DisplayManager.DisplayListener {
     private CameraPreview preview;
     private TextView status, chip, placeholderTitle, placeholderBody, lensValue, footnote;
-    private View placeholder, previewRow, lensRow, stopButton;
+    private View placeholder, previewRow, lensRow, screenRow, stopButton;
     private TextView controlButton;
-    private Switch previewSwitch;
+    private Switch previewSwitch, screenSwitch;
+    private boolean screenSharing;
+    private static final int SCREEN_REQUEST = 7;
     private CameraService service;
     private boolean bound, visible, scanning, streaming, phonePreview = true;
     private boolean pendingEnable, pendingScan;
@@ -126,6 +129,14 @@ public final class MainActivity extends Activity implements CameraService.Listen
         divider(camera);
         lensValue = text("", 14, ACCENT, false);
         lensRow = row(camera, "Lens", lensValue, v -> { if (service != null) service.switchLens(); });
+
+        section(panel, "Screen share");
+        LinearLayout screenCard = card(panel);
+        screenSwitch = new Switch(this);
+        screenSwitch.setThumbTintList(states(0xffffffff, 0xffc4c7cc));
+        screenSwitch.setTrackTintList(states(ACCENT, 0xff3a3d43));
+        screenSwitch.setClickable(false); screenSwitch.setFocusable(false);
+        screenRow = row(screenCard, "Share phone screen", screenSwitch, v -> toggleScreen());
 
         section(panel, "Pairing");
         LinearLayout pairing = card(panel);
@@ -250,22 +261,24 @@ public final class MainActivity extends Activity implements CameraService.Listen
         String label; boolean primary = true;
         if (scanning) { label = "Cancel scan"; primary = false; }
         else if (!sharing) label = paired() ? "Enable PC control" : "Scan PC pairing code";
-        else if (streaming) { label = "Stop camera"; primary = false; }
-        else label = "Start camera";
+        else if (streaming) { label = screenSharing ? "Pause screen share" : "Stop camera"; primary = false; }
+        else label = screenSharing ? "Resume screen share" : "Start camera";
         controlButton.setText(label);
         controlButton.setTextColor(primary ? 0xffffffff : TEXT);
         controlButton.setBackground(ripple(round(primary ? ACCENT : CARD, 12, primary ? 0 : LINE)));
 
         previewSwitch.setChecked(phonePreview);
         lensValue.setText(front ? "Front · switch" : "Rear · switch");
-        enable(previewRow, sharing && service != null && !scanning);
-        enable(lensRow, sharing && service != null && !scanning);
+        screenSwitch.setChecked(screenSharing);
+        enable(previewRow, sharing && service != null && !scanning && !screenSharing);
+        enable(lensRow, sharing && service != null && !scanning && !screenSharing);
+        enable(screenRow, sharing && !scanning);
         stopButton.setVisibility(sharing ? View.VISIBLE : View.GONE);
 
         String chipText; int chipColor;
         if (scanning) { chipText = "Scanning"; chipColor = AMBER; }
         else if (!sharing) { chipText = "Off"; chipColor = MUTED; }
-        else if (streaming) { chipText = "Live"; chipColor = RED; }
+        else if (streaming) { chipText = screenSharing ? "Live · Screen" : "Live"; chipColor = RED; }
         else if (connected) { chipText = "Connected"; chipColor = GREEN; }
         else { chipText = "Waiting for PC"; chipColor = AMBER; }
         chip.setText(chipText);
@@ -275,6 +288,11 @@ public final class MainActivity extends Activity implements CameraService.Listen
         if (!paired()) { title = "Not paired"; body = "Open CameraBridge on your PC and scan the pairing code it shows."; }
         else if (!sharing) { title = "PC control is off"; body = "Enable PC control so your computer can start the camera."; }
         else if (!connected) { title = "Waiting for your PC"; body = "Open CameraBridge on the PC. Both devices need to be on the same Wi-Fi network."; }
+        else if (screenSharing) {
+            title = streaming ? "Sharing your screen" : "Screen share paused";
+            body = streaming ? "Switch to your game. In Discord on the PC, pick the CameraBridge camera."
+                             : "Resume here or from the PC.";
+        }
         else if (!streaming) { title = "Connected"; body = "Start the camera here or from the PC."; }
         else { title = "Preview off"; body = "Your PC is still receiving video."; }
         placeholderTitle.setText(title); placeholderBody.setText(body);
@@ -282,6 +300,27 @@ public final class MainActivity extends Activity implements CameraService.Listen
 
     // ---- Behavior --------------------------------------------------------------------------
 
+    private void toggleScreen() {
+        if (!CameraService.available) { status.setText("Enable PC control first."); return; }
+        if (screenSharing) {
+            startService(new Intent(this, CameraService.class).setAction(CameraService.SCREEN_STOP));
+            status.setText("Stopping screen share; switching back to the camera."); return;
+        }
+        MediaProjectionManager projection = (MediaProjectionManager)getSystemService(MEDIA_PROJECTION_SERVICE);
+        try { startActivityForResult(projection.createScreenCaptureIntent(), SCREEN_REQUEST); }
+        catch (ActivityNotFoundException unavailable) { status.setText("Screen capture isn't available on this phone."); }
+    }
+    @Override protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (code != SCREEN_REQUEST) return;
+        if (result != RESULT_OK || data == null) { status.setText("Screen share cancelled."); return; }
+        if (!CameraService.available) { status.setText("Enable PC control first."); return; }
+        try {
+            startForegroundService(new Intent(this, CameraService.class).setAction(CameraService.SCREEN)
+                .putExtra("code", result).putExtra("data", data));
+            status.setText("Starting screen share…");
+        } catch (Exception error) { status.setText("Could not start screen share: " + error.getMessage()); }
+    }
     private void pasteDialog() {
         EditText text = new EditText(this); text.setHint("Pairing text from the PC");
         text.setSingleLine(false); text.setMaxLines(4);
@@ -302,7 +341,7 @@ public final class MainActivity extends Activity implements CameraService.Listen
     }
 
     @Override public void onResume() {
-        super.onResume(); visible = true;
+        super.onResume(); visible = true; screenSharing = CameraService.screen;
         ((DisplayManager)getSystemService(DISPLAY_SERVICE)).registerDisplayListener(this, main);
         if (CameraService.available) bindControl();
         else if (pendingEnable && cameraAllowed()) {
@@ -370,7 +409,7 @@ public final class MainActivity extends Activity implements CameraService.Listen
         getSharedPreferences("camera", MODE_PRIVATE).edit().putBoolean("wanted", false).apply();
         if (service != null) service.stopSharing();
         else if (CameraService.available) startService(new Intent(this, CameraService.class).setAction(CameraService.STOP));
-        detachControl(); showPreview(false); streaming = false;
+        detachControl(); showPreview(false); streaming = false; screenSharing = false;
         status.setText("Sharing stopped. The PC can no longer start the camera.");
         refresh();
     }
@@ -413,8 +452,9 @@ public final class MainActivity extends Activity implements CameraService.Listen
     }
     @Override public void state(String text, boolean phonePreview, boolean front, boolean streaming) {
         status.setText(text); this.streaming = streaming; this.front = front; this.phonePreview = phonePreview;
+        screenSharing = CameraService.screen;
         boolean sharing = CameraService.available;
-        if (!scanning) showPreview(phonePreview && streaming && sharing);
+        if (!scanning) showPreview(phonePreview && streaming && sharing && !screenSharing);
         if (!sharing && bound) detachControl(); else attachPreview();
         refresh();
     }

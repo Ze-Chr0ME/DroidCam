@@ -2,81 +2,72 @@
 
 # CameraBridge
 
-Use your Android phone as a Windows webcam over Wi-Fi. Pair by scanning a QR
-code, then select **CameraBridge** in Discord, Zoom, or another webcam app.
+Use your Android phone as a Windows webcam over Wi-Fi. Scan the pairing code,
+then choose **CameraBridge** as the camera in Discord, Zoom, or another video app.
 
-The GitHub repository is named DroidCam; the apps are named CameraBridge.
-This project is independent of the commercial DroidCam product.
+Video stays on your local network and travels over TLS with certificate pinning.
+There is no audio stream or recording; use your PC microphone for sound.
 
 ## Screenshots
 
-### Pair your phone
+**Pairing** — scan the QR code from the phone app to connect.
 
-![Windows receiver showing QR pairing and the camera preview area](docs/screenshots/windows-pairing.png)
+![Windows receiver on the Pair phone tab, waiting for a phone to connect](docs/screenshots/windows-pairing.png)
 
-### Adjust the camera
+**Camera settings** — resolution, lens, frame rate, bitrate, mirroring, and preview controls.
 
-![Windows receiver showing resolution, lens, frame rate, bitrate, and preview controls](docs/screenshots/windows-settings.png)
+![Windows receiver on the Settings tab, showing camera and preview controls](docs/screenshots/windows-settings.png)
 
-These are actual Windows app captures from a disposable demo profile. The QR
-code does not contain the installed app's pairing credentials. Android uses a
-matching dark interface with a camera preview, status chip, and side controls;
-an Android screenshot is not included because no test device was available.
+Captured from the Windows app using a temporary pairing profile. No phone was
+connected during these captures; the QR code belongs to the discarded profile.
 
-## Features
+## What you need
 
-- Streams H.264 video over the local network with TLS and certificate pinning.
-- Provides a Windows virtual webcam without requiring OBS or a Unity runtime.
-- Supports rear/front cameras, 360p, 540p, and 720p, with 15–30 fps and 1–8 Mb/s bitrate.
-- Lets the PC start and stop capture, switch cameras, and control the phone preview.
-- Keeps streaming while you switch phone apps or lock the screen.
-- Stops sharing when you swipe the phone app away from recent apps.
-- Uses native Windows controls and a Rust streaming core. No browser or Python runtime ships in the Windows app.
+- A 64-bit Windows PC, with administrator access for the initial webcam and firewall setup.
+- An ARM64 Android phone running Android 8.0 or later.
+- Both devices on the same local network, with permission to reach each other.
+  Guest Wi-Fi with client isolation will prevent a connection.
 
-Video is streamed, not saved as a recording. Audio is not transmitted; select
-your PC microphone separately.
+## Set up
 
-## Requirements
+Build the apps using the commands below. The generated packages live in `dist/`
+and are not tracked in this repository.
 
-| Component | Requirement |
-| --- | --- |
-| PC | 64-bit Windows; administrator access for initial webcam/firewall setup |
-| Phone | Android 8.0 or later, ARM64, camera permission |
-| Network | Both devices on the same trusted local network; no client isolation |
+1. Extract `CameraBridge-Windows-Rust.zip` and open `CameraBridge.exe` inside
+   `CameraBridge-Rust`. Keep the `third_party` folder beside the executable.
+2. Click **Set up Windows webcam** and approve the administrator prompt.
+   Restart your video app after this first setup.
+3. Install `CameraBridge-Android.apk` on your phone and allow camera access.
+4. On the PC, open **Pair phone**. On the phone, tap **Scan PC pairing code**
+   and scan the QR code. You can also copy and paste the pairing text.
+5. Choose **CameraBridge** as the camera in your video app.
 
-## Get started
+After building locally, you can also run
+`dist/CameraBridge-Rust/CameraBridge.exe` directly.
 
-Build the apps using the instructions below. Build outputs are local artifacts,
-not files tracked in this repository.
+If the PC displays the wrong network address, enter its LAN IPv4 address and
+click **Update** before scanning. Keep pairing codes private: they grant access
+to control the phone camera.
 
-1. Extract the Windows package, or open `dist/CameraBridge-Rust/CameraBridge.exe`
-   after building. Keep its `third_party` folder beside the executable.
-2. Click **Set up Windows webcam**. Approve elevation to register the webcam
-   and configure the firewall. Restart your video app after the first setup.
-3. Install `dist/CameraBridge-Android.apk` on the phone and allow camera access.
-4. Open **Pair phone** on the PC. On the phone, tap **Scan PC pairing code**
-   and scan the displayed QR code. Pasting the pairing text is also supported.
-5. Select **CameraBridge** as the camera in your video app. Use **Start camera**
-   or **Stop camera** on the PC to control capture.
+## Camera controls
 
-If the PC shows the wrong network address, enter its LAN IPv4 address and click
-**Update** before pairing. Pairing codes grant camera access: keep them private.
+The Windows app controls capture with **Start camera** and **Stop camera**.
+In **Settings**, choose the rear or front lens, 360p/540p/720p resolution,
+15/20/24/30 fps, and a bitrate from 1–8 Mb/s, then click **Apply changes**.
+Horizontal and vertical mirroring, steady frame rate, and phone preview are
+also available. You can lower the PC preview frame rate or turn it off.
 
-## Background behavior
-
-Home, switching apps, and screen lock leave sharing active. The Android
-foreground notification provides a **Stop sharing** action. On phones with
-aggressive battery management, allow unrestricted background activity.
-
-Swiping CameraBridge away from recent apps stops capture, closes the PC
-connection, removes the notification, and releases its wake/Wi-Fi locks. Reopen
-the app and enable PC control to share again. **Stop camera** only pauses capture;
-**Stop sharing** also disables remote camera access.
+Sharing continues when you switch phone apps or lock the screen. **Stop camera**
+pauses capture while leaving PC control enabled. To end the session, use
+**Stop sharing** in the phone app or its notification. Swiping the phone app
+away from recent apps also ends sharing; reopen it and tap **Enable PC control**
+to reconnect.
 
 ## Build from source
 
-Install Rust stable **1.99+**, Visual Studio C++ build tools and the Windows SDK,
-JDK **17+**, and Python **3.12+**. Run from the repository root on Windows:
+On Windows, install Rust stable, Visual Studio C++ build tools with the Windows
+SDK, JDK 17+, and Python 3.12+. The current Windows build was checked with
+Rust 1.99.1. Run these commands from the repository root:
 
 ```powershell
 powershell -NoProfile -File scripts/build_windows.ps1
@@ -84,21 +75,20 @@ python scripts/build_android.py
 python scripts/package_release.py
 ```
 
-The Android builder downloads and caches Google's SDK/NDK and ZXing under
-`.tools`. The first build needs internet access. Keep the generated
-`.tools/camerabridge-local.jks` private and backed up: the same key is required
-to install future APKs over your existing installation.
+The Android builder downloads the SDK, NDK, and ZXing into `.tools` on its first
+run. Keep `.tools/camerabridge-local.jks` private and backed up: future APKs need
+the same signing key to update an existing installation.
 
-Outputs:
+The packaged outputs are:
 
 - `dist/CameraBridge-Windows-Rust.zip`
 - `dist/CameraBridge-Android.apk`
 - `dist/SHA256SUMS-Rust.txt`
 
-The Windows package includes setup scripts, third-party notices, and a
-`VALIDATION.json` report from its self-test. The APK targets ARM64 phones only.
+The Windows package includes webcam setup scripts, third-party notices, and a
+`VALIDATION.json` self-test report. The APK supports ARM64 only.
 
-### Checks
+### Development checks
 
 ```powershell
 cargo test --locked --workspace
@@ -107,32 +97,27 @@ powershell -NoProfile -File scripts/check_jni.ps1
 powershell -NoProfile -File scripts/check_rust_ui.ps1
 ```
 
-The tests cover packet bounds, congestion recovery, rotation, FPS policy, TLS,
-decoding, virtual webcam row order, settings persistence, and JNI lifecycle
-handling. Phone capture, prolonged screen lock, launcher icon appearance, and
-video-app compatibility still need real-device verification.
+Phone capture, prolonged screen lock, and compatibility with video apps still
+need real-device testing.
 
-### Icon and documentation assets
+To refresh the screenshots, close the Windows receiver and run
+`powershell -NoProfile -File scripts/capture_screenshots.ps1` after building it.
+The script captures both tabs with a temporary profile and removes that profile
+afterward. To regenerate the app icons, install Pillow and run
+`python scripts/generate_icons.py`.
 
-The shared camera mark is in `assets/icon.png` and `assets/icon.ico`. Windows
-embeds the ICO into the executable; Android includes density-specific launcher
-images, an adaptive icon, and a notification silhouette.
+## Troubleshooting
 
-To regenerate the icons, install Pillow in your development environment and run
-`python scripts/generate_icons.py`. To refresh the Windows screenshots, close
-the receiver and run `powershell -NoProfile -File scripts/capture_screenshots.ps1`.
-That script creates and removes an isolated pairing profile.
+| Problem | What to check |
+| --- | --- |
+| Phone cannot connect | Confirm the PC address, Windows Firewall rules, VPN routing, and that the router allows devices to communicate. |
+| CameraBridge is missing from your video app | Run **Set up Windows webcam**, then restart the video app. |
+| Streaming stops when the phone locks | Allow unrestricted battery use and background activity for CameraBridge. |
+| High PC CPU usage | Decoding currently uses OpenH264 software decoding. Try a lower resolution or frame rate, or turn off PC preview. |
 
-## Troubleshooting and limitations
+See the [architecture notes](docs/ARCHITECTURE.md),
+[third-party components and licenses](THIRD_PARTY.md), and
+[legacy Python receiver documentation](docs/LEGACY_README.md) for more detail.
 
-- **Phone cannot connect:** check LAN access, the displayed IPv4 address,
-  Windows Firewall, VPN routing, and router client isolation.
-- **No webcam in your video app:** run webcam setup, then restart the video app.
-- **Phone stops when locked:** enable unrestricted battery/background access.
-- **High PC CPU usage:** the receiver currently uses OpenH264 software decoding.
-  Reduce resolution or FPS; disabling PC preview also reduces preview work.
-- **No audio or saved video:** this is a live video webcam bridge.
-
-See [architecture and implementation notes](docs/ARCHITECTURE.md),
-[legacy Python receiver documentation](docs/LEGACY_README.md), and
-[third-party components and licenses](THIRD_PARTY.md).
+The repository is named DroidCam; the apps are named CameraBridge. This project
+is independent of the commercial DroidCam product.

@@ -64,6 +64,10 @@ struct Ui {
     live: bool,
     streaming: bool,
     connected: bool,
+    battery: Option<u8>,
+    charging: bool,
+    /// Lowest low-battery threshold already notified; 100 when none since the last charge.
+    battery_alert: u8,
     hover: HWND,
     toast: Option<(String, Instant)>,
     surface: Option<Surface>,
@@ -118,6 +122,7 @@ impl Ui {
         self.button(hwnd, 107, "Apply changes", Some(Tab::Settings));
         for (id, label) in [
             (201, "Mirror horizontally"),
+            (204, "Mirror vertically"),
             (202, "Steady frame rate"),
             (203, "Phone preview"),
         ] {
@@ -228,10 +233,11 @@ impl Ui {
                 100 => (self.width - 24 - 152, 18, 152, 40),
                 106 => (24, 566, 272, 38),
                 103 => (224, 518, 72, 36),
-                107 => (24, 540, 272, 38),
+                107 => (24, 574, 272, 38),
                 201 => (16, 422, 288, 34),
-                202 => (16, 456, 288, 34),
-                203 => (16, 490, 288, 34),
+                204 => (16, 456, 288, 34),
+                202 => (16, 490, 288, 34),
+                203 => (16, 524, 288, 34),
                 _ => (0, 0, 0, 0),
             };
             self.place(b.hwnd, area, b.tab.is_none_or(|t| t == self.tab));
@@ -382,11 +388,39 @@ impl Ui {
                 self.draft.fps,
                 lens
             ),
-            r(x0 + 192, 22, self.width - x0 - 192 - 200, 32),
+            r(
+                x0 + 192,
+                22,
+                self.width - x0 - 192 - 200 - if self.battery.is_some() { 172 } else { 0 },
+                32,
+            ),
             self.fonts.body,
             MUTED,
             left,
         );
+        if let Some(level) = self.battery {
+            let bx = self.width - 24 - 152 - 16 - 156;
+            let color = if self.charging {
+                GREEN
+            } else if level <= 10 {
+                RED
+            } else if level <= 20 {
+                AMBER
+            } else {
+                INK
+            };
+            p.round(r(bx, 22, 156, 32), 32, CARD, CARD);
+            p.round(r(bx + 14, 33, 20, 10), 3, CARD, color);
+            p.fill(r(bx + 34, 36, 2, 4), color);
+            let fill = (16 * level as i32 / 100).max(1);
+            p.fill(r(bx + 16, 35, fill, 6), color);
+            let label = if self.charging {
+                format!("{level}% · charging")
+            } else {
+                format!("{level}%")
+            };
+            p.text(&label, r(bx + 42, 22, 108, 32), self.fonts.body, INK, left);
+        }
 
         // Video
         let video = self.video_rect();
@@ -512,7 +546,7 @@ impl Ui {
         let pressed = item.itemState & ODS_SELECTED != 0;
         let hover = self.hover == item.hwndItem;
         let segment = id == 104 || id == 105;
-        let toggle = [201, 202, 203].contains(&id);
+        let toggle = [201, 202, 203, 204].contains(&id);
         let primary = (id == 100 && !self.streaming) || (id == 107 && self.dirty);
         let quiet = id == 107 && !self.dirty;
         p.fill(
@@ -545,6 +579,7 @@ impl Ui {
             }
             let on = match id {
                 201 => self.draft.mirror,
+                204 => self.draft.flip,
                 202 => self.draft.steady_fps,
                 _ => self.draft.phone_preview,
             };
@@ -650,9 +685,10 @@ impl Ui {
                 self.dirty = false;
                 self.toast = Some(("Settings applied".into(), Instant::now()));
             }
-            201..=203 => {
+            201..=204 => {
                 match id {
                     201 => self.draft.mirror = !self.draft.mirror,
+                    204 => self.draft.flip = !self.draft.flip,
                     202 => self.draft.steady_fps = !self.draft.steady_fps,
                     _ => self.draft.phone_preview = !self.draft.phone_preview,
                 };
@@ -711,7 +747,61 @@ impl Ui {
         }
         Ok(())
     }
+    /// Windows notification through a tray icon balloon, shown as a toast on Windows 10+.
+    unsafe fn notify(&mut self, hwnd: HWND, title: &str, body: &str) {
+        let copy = |dst: &mut [u16], s: &str| {
+            let n = dst.len() - 1;
+            for (d, c) in dst.iter_mut().zip(s.encode_utf16().take(n).chain([0])) {
+                *d = c;
+            }
+        };
+        let mut n: NOTIFYICONDATAW = std::mem::zeroed();
+        n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        n.hWnd = hwnd;
+        n.uID = 1;
+        n.uFlags = NIF_ICON | NIF_TIP;
+        n.hIcon = LoadIconW(GetModuleHandleW(null()), std::ptr::without_provenance(1));
+        copy(&mut n.szTip, "CameraBridge");
+        if Shell_NotifyIconW(NIM_MODIFY, &n) == 0 {
+            Shell_NotifyIconW(NIM_ADD, &n);
+        }
+        n.uFlags = NIF_INFO;
+        n.dwInfoFlags = NIIF_WARNING;
+        copy(&mut n.szInfoTitle, title);
+        copy(&mut n.szInfo, body);
+        Shell_NotifyIconW(NIM_MODIFY, &n);
+        self.toast = Some((title.into(), Instant::now()));
+    }
+    /// Runs even while minimized so low-battery alerts still arrive.
+    unsafe fn check_battery(&mut self, hwnd: HWND) {
+        let (battery, charging) = {
+            let s = self.receiver.state.lock().unwrap();
+            (s.battery, s.charging)
+        };
+        if (battery, charging) == (self.battery, self.charging) {
+            return;
+        }
+        self.battery = battery;
+        self.charging = charging;
+        if let Some(level) = battery {
+            if charging || level > 25 {
+                self.battery_alert = 100;
+            } else if let Some(&threshold) = [10u8, 20]
+                .iter()
+                .find(|&&t| level <= t && t < self.battery_alert)
+            {
+                self.battery_alert = threshold;
+                self.notify(
+                    hwnd,
+                    &format!("Phone battery at {level}%"),
+                    "Plug in your phone to keep the CameraBridge stream running.",
+                );
+            }
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
     unsafe fn tick(&mut self, hwnd: HWND) {
+        self.check_battery(hwnd);
         if IsIconic(hwnd) != 0 {
             return;
         }
@@ -900,6 +990,9 @@ pub fn run() -> Result<()> {
             live: false,
             streaming,
             connected: false,
+            battery: None,
+            charging: false,
+            battery_alert: 100,
             hover: null_mut(),
             toast: None,
             surface: None,
@@ -924,6 +1017,11 @@ pub fn run() -> Result<()> {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_DESTROY {
         KillTimer(hwnd, 1);
+        let mut n: NOTIFYICONDATAW = std::mem::zeroed();
+        n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        n.hWnd = hwnd;
+        n.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &n);
         PostQuitMessage(0);
         return 0;
     }

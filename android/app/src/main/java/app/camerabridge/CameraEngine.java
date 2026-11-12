@@ -6,13 +6,18 @@ import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
 import android.hardware.camera2.*;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
+import android.media.projection.MediaProjection;
 import android.os.*;
 import android.util.Range;
 import android.util.Size;
+import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.Surface;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
@@ -43,6 +48,21 @@ final class CameraEngine {
     private CameraCaptureSession session;
     private MediaCodec encoder;
     private Surface input, preview;
+    private MediaProjection projection;
+    private VirtualDisplay virtualDisplay;
+    private boolean displayListening, displayPortrait;
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        public void onDisplayAdded(int id) { }
+        public void onDisplayRemoved(int id) { }
+        public void onDisplayChanged(int id) {
+            if (projection == null || id != Display.DEFAULT_DISPLAY) return;
+            try {
+                DisplayMetrics metrics = displayMetrics();
+                boolean portrait = metrics.widthPixels < metrics.heightPixels;
+                if (portrait != displayPortrait) { displayPortrait = portrait; rebuild(); }
+            } catch (Exception error) { fail(generation, error); }
+        }
+    };
     private StreamOptions options = StreamOptions.defaults();
     private boolean connected;
     private volatile int displayDegrees = 90;
@@ -73,12 +93,78 @@ final class CameraEngine {
     }
 
     void rotation(int degrees) { displayDegrees = degrees; }
+    void screen(MediaProjection value) {
+        if (closed) { if (value != null) value.stop(); return; }
+        handler.post(() -> {
+            if (projection == value) return;
+            closeCamera(); releaseScreen(); projection = value;
+            if (projection != null) {
+                try {
+                    DisplayMetrics metrics = displayMetrics();
+                    Size size = screenSize(metrics);
+                    // Consume consent immediately, even while disconnected or paused.
+                    // Android 14 permits only one display creation per projection.
+                    virtualDisplay = projection.createVirtualDisplay("CameraBridge screen", size.getWidth(), size.getHeight(),
+                        metrics.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, handler);
+                    if (virtualDisplay == null) throw new IllegalStateException("Screen display could not start");
+                } catch (Exception error) {
+                    releaseScreen();
+                    fail(generation, error);
+                    return;
+                }
+            }
+            rebuild();
+        });
+    }
     Packet poll(long milliseconds) throws InterruptedException { return NativeBridge.queuePoll(queue, milliseconds); }
+
+    private DisplayMetrics displayMetrics() {
+        DisplayMetrics metrics = new DisplayMetrics();
+        ((DisplayManager)context.getSystemService(Context.DISPLAY_SERVICE)).getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(metrics);
+        return metrics;
+    }
+
+    private Size screenSize(DisplayMetrics metrics) {
+        double scale = Math.min((double)options.width / metrics.widthPixels, (double)options.height / metrics.heightPixels);
+        return new Size(Math.max(160, (int)(metrics.widthPixels * scale) / 16 * 16),
+            Math.max(96, (int)(metrics.heightPixels * scale) / 16 * 16));
+    }
+
+    private void releaseScreen() {
+        if (displayListening) {
+            ((DisplayManager)context.getSystemService(Context.DISPLAY_SERVICE)).unregisterDisplayListener(displayListener);
+            displayListening = false;
+        }
+        if (virtualDisplay != null) { virtualDisplay.release(); virtualDisplay = null; }
+        if (projection != null) { projection.stop(); projection = null; }
+    }
 
     private void rebuild() {
         if (closed) return;
         closeCamera();
+        if (projection != null && !displayListening) {
+            try {
+                DisplayMetrics metrics = displayMetrics();
+                displayPortrait = metrics.widthPixels < metrics.heightPixels;
+                ((DisplayManager)context.getSystemService(Context.DISPLAY_SERVICE)).registerDisplayListener(displayListener, handler);
+                displayListening = true;
+            } catch (Exception error) { fail(generation, error); return; }
+        }
         if (!connected || !options.enabled) return;
+        if (projection != null) {
+            final int current = generation;
+            try {
+                DisplayMetrics metrics = displayMetrics();
+                displayPortrait = metrics.widthPixels < metrics.heightPixels;
+                Size size = screenSize(metrics);
+                createEncoder(size, current, options);
+                virtualDisplay.resize(size.getWidth(), size.getHeight(), metrics.densityDpi);
+                virtualDisplay.setSurface(input);
+                listener.info(size.getWidth(), size.getHeight(), 0, false);
+                active = true; listener.state("Screen live · sharing phone screen", false);
+            } catch (Exception error) { fail(current, error); }
+            return;
+        }
         if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             listener.state("Camera permission is missing. Open CameraBridge to grant it.", true); return;
         }
@@ -167,6 +253,7 @@ final class CameraEngine {
     }
 
     private void createEncoder(Size size, final int current, final StreamOptions settings) throws Exception {
+        final boolean screenMode = projection != null;
         MediaFormat format = MediaFormat.createVideoFormat("video/avc", size.getWidth(), size.getHeight());
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_BIT_RATE, settings.bitrate);
@@ -216,7 +303,8 @@ final class CameraEngine {
                     if (buffer == null || info.size <= 0) return;
                     buffer.position(info.offset); buffer.limit(info.offset + info.size);
                     byte[] data = new byte[info.size]; buffer.get(data);
-                    if (NativeBridge.queuePush(queue, data, info.flags, sensor, displayDegrees, settings.front)) {
+                    if (NativeBridge.queuePush(queue, data, info.flags, screenMode ? 0 : sensor,
+                        screenMode ? 0 : displayDegrees, !screenMode && settings.front)) {
                         Bundle parameters = new Bundle();
                         parameters.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
                         codec.setParameters(parameters);
@@ -250,6 +338,7 @@ final class CameraEngine {
 
     private void closeCamera() {
         generation++; active = false;
+        if (virtualDisplay != null) try { virtualDisplay.setSurface(null); } catch (RuntimeException ignored) { }
         if (session != null) { session.close(); session = null; }
         if (camera != null) { camera.close(); camera = null; }
         if (encoder != null) {
@@ -262,7 +351,7 @@ final class CameraEngine {
 
     void shutdown() {
         closed = true;
-        handler.post(() -> { connected = false; preview = null; closeCamera(); shutdownClosed = true; finishShutdown(); });
+        handler.post(() -> { connected = false; preview = null; closeCamera(); releaseScreen(); shutdownClosed = true; finishShutdown(); });
     }
     private boolean queueDestroyed;
     private void finishShutdown() {

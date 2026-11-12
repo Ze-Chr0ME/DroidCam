@@ -14,6 +14,7 @@ pub struct Settings {
     pub bitrate_mbps: f64,
     pub preview_fps: u32,
     pub mirror: bool,
+    pub flip: bool,
     pub steady_fps: bool,
     pub phone_preview: bool,
     pub lens: String,
@@ -26,6 +27,7 @@ impl Default for Settings {
             bitrate_mbps: 3.,
             preview_fps: 30,
             mirror: false,
+            flip: false,
             steady_fps: true,
             phone_preview: true,
             lens: "rear".into(),
@@ -104,14 +106,16 @@ pub fn write_packet(w: &mut impl Write, data: &[u8], rotation: u32) -> io::Resul
     w.flush()
 }
 
-/// RGB top-down -> RGBA top-down, clockwise rotation, optional horizontal mirror,
+/// RGB top-down -> RGBA top-down, clockwise rotation, optional horizontal mirror and vertical flip,
 /// aspect-preserving letterbox. Conversion writes directly into the output buffer.
+#[allow(clippy::too_many_arguments)]
 pub fn normalize(
     rgb: &[u8],
     w: usize,
     h: usize,
     rotation: u32,
     mirror: bool,
+    flip: bool,
     target: (usize, usize),
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
@@ -128,7 +132,7 @@ pub fn normalize(
     if tw == 0 || th == 0 || tw > 1280 || th > 720 {
         return Err(io::Error::other("Invalid target"));
     }
-    if rotation == 0 && !mirror && (w, h) == target {
+    if rotation == 0 && !mirror && !flip && (w, h) == target {
         out.resize(w * h * 4, 255);
         for (src, dst) in rgb
             .as_chunks::<3>()
@@ -174,6 +178,7 @@ pub fn normalize(
     let ys = axis(rh, dh);
     let offset = |rx: usize, ry: usize| {
         let rx = if mirror { rw - 1 - rx } else { rx };
+        let ry = if flip { rh - 1 - ry } else { ry };
         let (sx, sy) = match rotation {
             90 => (ry, h - 1 - rx),
             180 => (w - 1 - rx, h - 1 - ry),
@@ -249,15 +254,19 @@ mod tests {
         // R G / B W. The webcam row order must be B W / R G.
         let rgb = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
         let mut rgba = vec![];
-        normalize(&rgb, 2, 2, 0, false, (2, 2), &mut rgba).unwrap();
+        normalize(&rgb, 2, 2, 0, false, false, (2, 2), &mut rgba).unwrap();
         let mut dib = vec![0; 16];
         bottom_up_copy(&rgba, 2, &mut dib);
         assert_eq!(&dib[..4], &[0, 0, 255, 255]);
         assert_eq!(&dib[8..12], &[255, 0, 0, 255]);
-        normalize(&rgb, 2, 2, 90, false, (2, 2), &mut rgba).unwrap();
+        normalize(&rgb, 2, 2, 90, false, false, (2, 2), &mut rgba).unwrap();
         assert_eq!(&rgba[..4], &[0, 0, 255, 255]);
-        normalize(&rgb, 2, 2, 0, true, (2, 2), &mut rgba).unwrap();
+        normalize(&rgb, 2, 2, 0, true, false, (2, 2), &mut rgba).unwrap();
         assert_eq!(&rgba[..4], &[0, 255, 0, 255]);
+        normalize(&rgb, 2, 2, 0, false, true, (2, 2), &mut rgba).unwrap();
+        assert_eq!(&rgba[..4], &[0, 0, 255, 255]);
+        normalize(&rgb, 2, 2, 0, true, true, (2, 2), &mut rgba).unwrap();
+        assert_eq!(&rgba[..4], &[255, 255, 255, 255]);
     }
     #[test]
     fn reject_1080p() {
@@ -271,7 +280,7 @@ mod tests {
     fn scaling_interpolates_instead_of_pixelating() {
         let rgb = [0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255];
         let mut out = vec![];
-        normalize(&rgb, 2, 2, 0, false, (4, 4), &mut out).unwrap();
+        normalize(&rgb, 2, 2, 0, false, false, (4, 4), &mut out).unwrap();
         assert_eq!(
             &out[..16],
             &[0, 0, 0, 255, 64, 64, 64, 255, 191, 191, 191, 255, 255, 255, 255, 255]

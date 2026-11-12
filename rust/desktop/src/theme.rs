@@ -14,6 +14,7 @@ pub const ACCENT_HI: u32 = 0x6092FA;
 pub const ACCENT_DOWN: u32 = 0x3C6CD6;
 pub const GREEN: u32 = 0x3FB97A;
 pub const AMBER: u32 = 0xE0A84A;
+pub const RED: u32 = 0xEF6B62;
 pub const WHITE: u32 = 0xFFFFFF;
 pub const VIDEO: u32 = 0x08090A;
 pub fn wide(s: &str) -> Vec<u16> {

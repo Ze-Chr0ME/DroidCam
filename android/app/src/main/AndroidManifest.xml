@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -16,7 +17,7 @@
     <application android:label="CameraBridge" android:icon="@mipmap/ic_launcher" android:theme="@android:style/Theme.Material.NoActionBar"
         android:allowBackup="false" android:usesCleartextTraffic="false">
         <!-- Deliver onTaskRemoved so the service clears sharing intent and releases resources itself. -->
-        <service android:name=".CameraService" android:exported="false" android:foregroundServiceType="camera" android:stopWithTask="false" />
+        <service android:name=".CameraService" android:exported="false" android:foregroundServiceType="camera|mediaProjection" android:stopWithTask="false" />
         <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize">
             <intent-filter>

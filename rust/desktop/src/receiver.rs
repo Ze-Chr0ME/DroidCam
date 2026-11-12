@@ -23,6 +23,8 @@ pub struct State {
     pub size: (usize, usize),
     pub sequence: u64,
     pub client: Option<TcpStream>,
+    pub battery: Option<u8>,
+    pub charging: bool,
     pub stop: bool,
 }
 pub struct Receiver {
@@ -96,6 +98,8 @@ impl Receiver {
             frame: vec![],
             sequence: 0,
             client: None,
+            battery: None,
+            charging: false,
             stop: false,
         }));
         let listener = TcpListener::bind(bind)?;
@@ -128,6 +132,8 @@ impl Receiver {
                             }
                             let mut s = shared.lock().unwrap();
                             s.client = None;
+                            s.battery = None;
+                            s.charging = false;
                             s.frame.clear();
                             s.sequence += 1;
                             s.status = match result {
@@ -240,6 +246,11 @@ fn serve(
         if rotation == STATUS {
             let state: serde_json::Value = serde_json::from_slice(&packet)?;
             let mut s = shared.lock().unwrap();
+            s.battery = state["battery"]
+                .as_u64()
+                .filter(|&b| b <= 100)
+                .map(|b| b as u8);
+            s.charging = state["charging"].as_bool().unwrap_or(false);
             if state["revision"].as_u64() == Some(revision.into()) {
                 if let Some(p) = state["phone_preview"].as_bool() {
                     s.settings.phone_preview = p;
@@ -269,8 +280,20 @@ fn serve(
             }
             rgb.resize(w * h * 3, 0);
             yuv.write_rgb8(&mut rgb);
-            let mirror = shared.lock().unwrap().settings.mirror;
-            normalize(&rgb, w, h, rotation, mirror, settings.size(), &mut rgba)?;
+            let (mirror, flip) = {
+                let s = shared.lock().unwrap();
+                (s.settings.mirror, s.settings.flip)
+            };
+            normalize(
+                &rgb,
+                w,
+                h,
+                rotation,
+                mirror,
+                flip,
+                settings.size(),
+                &mut rgba,
+            )?;
             let (tw, th) = settings.size();
             camera.send(&rgba, tw, th)?;
             let mut s = shared.lock().unwrap();

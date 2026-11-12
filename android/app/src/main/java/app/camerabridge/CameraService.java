@@ -5,6 +5,8 @@ import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
 import android.net.wifi.WifiManager;
 import android.os.*;
 import android.view.Surface;
@@ -22,9 +24,13 @@ import javax.net.ssl.*;
 /** User-enabled camera service. Survives backgrounding, but stops when its task is removed. */
 public final class CameraService extends Service {
     static final String ARM = "app.camerabridge.ARM", STOP = "app.camerabridge.STOP";
+    static final String SCREEN = "app.camerabridge.SCREEN", SCREEN_STOP = "app.camerabridge.SCREEN_STOP";
     private static final int NOTIFICATION = 41;
     private static final String CHANNEL = "camerabridge-camera";
     static volatile boolean available;
+    static volatile boolean screen;
+    private MediaProjection projection;
+    private MediaProjection.Callback projectionCallback;
     interface Listener {
         void state(String text, boolean preview, boolean front, boolean streaming);
         void cameraInfo(int width, int height, int sensor, boolean front);
@@ -34,6 +40,23 @@ public final class CameraService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private WeakReference<Listener> listener = new WeakReference<>(null);
     private final AtomicReference<JSONObject> pendingStatus = new AtomicReference<>();
+    private volatile int battery = -1;
+    private volatile boolean charging;
+    private final BroadcastReceiver batteryReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+            if (level < 0 || scale <= 0) return;
+            int percent = Math.round(level * 100f / scale);
+            int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+            boolean plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+                || status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL;
+            if (battery != percent || charging != plugged) {
+                battery = percent; charging = plugged;
+                pendingStatus.set(snapshot());
+            }
+        }
+    };
     private CameraEngine engine;
     private volatile StreamOptions options = StreamOptions.defaults();
     private volatile boolean armed, connected;
@@ -61,15 +84,23 @@ public final class CameraService extends Service {
                 publish(text);
             }
         });
+        IntentFilter batteryFilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(batteryReceiver, batteryFilter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(batteryReceiver, batteryFilter);
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         if (intent != null && STOP.equals(intent.getAction())) { stopSharing(); return START_NOT_STICKY; }
+        if (intent != null && SCREEN.equals(intent.getAction())) {
+            startScreen(intent); return START_NOT_STICKY;
+        }
+        if (intent != null && SCREEN_STOP.equals(intent.getAction())) {
+            stopScreen("Screen share stopped; returning to camera", true); return START_NOT_STICKY;
+        }
         try {
             if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
                 throw new SecurityException("Open CameraBridge and allow camera access");
-            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
-            else startForeground(NOTIFICATION, notification());
+            foreground(screen);
             String value = intent == null ? null : intent.getStringExtra("pairing");
             if (value == null) value = getSharedPreferences("camera", MODE_PRIVATE).getString("pairing", null);
             if (value == null) throw new IllegalArgumentException("Pair with a PC first");
@@ -88,6 +119,61 @@ public final class CameraService extends Service {
         return START_NOT_STICKY;
     }
 
+    private void foreground(boolean projecting) {
+        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION, notification(),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA | (projecting ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION : 0));
+        else startForeground(NOTIFICATION, notification());
+    }
+
+    private void startScreen(Intent intent) {
+        MediaProjection candidate = null;
+        try {
+            // Even a stale consent result delivered with startForegroundService must promote first.
+            foreground(true);
+            if (!armed || !available) throw new IllegalStateException("Pair with a PC and enable sharing before sharing the screen");
+            Intent data = intent.getParcelableExtra("data");
+            int code = intent.getIntExtra("code", Activity.RESULT_CANCELED);
+            if (code != Activity.RESULT_OK || data == null) throw new IllegalArgumentException("Screen sharing consent was not granted");
+            if (screen) stopScreen("Replacing screen share", false);
+            MediaProjectionManager manager = (MediaProjectionManager)getSystemService(MEDIA_PROJECTION_SERVICE);
+            candidate = manager.getMediaProjection(code, data);
+            if (candidate == null) throw new IllegalStateException("Screen sharing could not start");
+            final MediaProjection current = candidate;
+            projectionCallback = new MediaProjection.Callback() {
+                @Override public void onStop() {
+                    if (projection == current) stopScreen("Screen share ended. Tap Share screen to start again.", true);
+                }
+            };
+            candidate.registerCallback(projectionCallback, main);
+            projection = candidate; screen = true;
+            engine.screen(candidate);
+            foreground(true);
+            error = ""; publish("Starting screen share");
+        } catch (Exception failure) {
+            if (candidate != null && candidate != projection) candidate.stop();
+            stopScreen("Screen sharing could not start", false);
+            try { foreground(false); } catch (Exception ignored) { }
+            error = failure.getMessage() == null ? "Screen sharing could not start" : failure.getMessage();
+            publish(error);
+            if (!armed) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); }
+        }
+    }
+
+    private void stopScreen(String text, boolean promote) {
+        MediaProjection previous = projection;
+        projection = null;
+        if (previous != null && projectionCallback != null) previous.unregisterCallback(projectionCallback);
+        projectionCallback = null;
+        screen = false;
+        engine.screen(null);
+        error = "";
+        if (promote && armed) {
+            try { foreground(false); }
+            catch (Exception failure) { error = failure.getMessage() == null ? "Could not restore camera foreground service" : failure.getMessage(); }
+        }
+        publish(error == null || error.isEmpty() ? text : error);
+    }
+
     @Override public IBinder onBind(Intent intent) { return binder; }
 
     @Override public void onTaskRemoved(Intent rootIntent) {
@@ -100,7 +186,7 @@ public final class CameraService extends Service {
     void listen(Listener value) {
         listener = new WeakReference<>(value);
         if (value != null) {
-            value.cameraInfo(captureWidth, captureHeight, sensor, options.front);
+            value.cameraInfo(captureWidth, captureHeight, screen ? 0 : sensor, !screen && options.front);
             value.state(message, options.preview, options.front, connected && options.enabled);
         }
     }
@@ -108,6 +194,7 @@ public final class CameraService extends Service {
     void rotation(int degrees) { engine.rotation(degrees); }
     boolean previewEnabled() { return options.preview; }
     boolean connected() { return connected; }
+    boolean screenSharing() { return screen; }
     void setPhonePreview(boolean enabled) {
         options = options.withPreview(enabled);
         engine.apply(options, connected);
@@ -137,9 +224,14 @@ public final class CameraService extends Service {
     private JSONObject snapshot() {
         try {
             StreamOptions current = options;
-            return new JSONObject().put("revision", current.revision).put("phone_preview", current.preview)
+            JSONObject state = new JSONObject().put("revision", current.revision).put("phone_preview", current.preview)
+                .put("source", screen ? "screen" : "camera")
                 .put("lens", current.front ? "front" : "rear").put("streaming", connected && current.enabled)
-                .put("active", engine.active).put("message", message).put("error", error);
+                .put("active", engine.active).put("message", message).put("error", error)
+                .put("charging", charging);
+            int percent = battery;
+            if (percent >= 0) state.put("battery", percent);
+            return state;
         } catch (Exception impossible) { throw new IllegalStateException(impossible); }
     }
 
@@ -159,7 +251,7 @@ public final class CameraService extends Service {
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         return new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("CameraBridge · PC control enabled")
-            .setContentText("Camera can be controlled by your paired PC, including while locked.")
+            .setContentText(screen ? "Sharing phone screen with your paired PC." : "Camera can be controlled by your paired PC, including while locked.")
             .setContentIntent(content).setOngoing(true).setOnlyAlertOnce(true)
             .addAction(new Notification.Action.Builder(null, "Stop sharing", stop).build()).build();
     }
@@ -263,7 +355,7 @@ public final class CameraService extends Service {
             int encoded = engine.takeEncoded();
             // A failed encoder must remain visible instead of being overwritten by LIVE 0.
             if (!error.isEmpty()) publish(error);
-            else if (engine.active) publish(String.format(Locale.ROOT, "LIVE · encoded %.0f / sent %.0f fps · Rust streaming",
+            else if (engine.active) publish(String.format(Locale.ROOT, screen ? "LIVE · screen · encoded %.0f / sent %.0f fps" : "LIVE · encoded %.0f / sent %.0f fps · Rust streaming",
                 encoded/seconds, sent/seconds));
             sent = 0; statsStart = now;
         }
@@ -282,6 +374,7 @@ public final class CameraService extends Service {
         armed = false; available = false; connected = false;
         getSharedPreferences("camera", MODE_PRIVATE).edit().putBoolean("wanted", false).apply();
         disconnectSocket(); engine.apply(options, false);
+        stopScreen("Screen sharing stopped", false);
         if (network != null) network.interrupt();
         publish("Sharing stopped. PC camera access is disabled.");
         stopForeground(STOP_FOREGROUND_REMOVE);
@@ -291,9 +384,11 @@ public final class CameraService extends Service {
     }
 
     @Override public void onDestroy() {
+        unregisterReceiver(batteryReceiver);
         armed = false; available = false; connected = false;
         disconnectSocket();
         if (network != null) network.interrupt();
+        stopScreen("Sharing stopped", false);
         engine.shutdown();
         if (wifi != null && wifi.isHeld()) wifi.release();
         if (wake != null && wake.isHeld()) wake.release();
